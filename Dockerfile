@@ -18,16 +18,3 @@ COPY . .
 EXPOSE 3000
 
 CMD ["node", "server.js"]
-```
-
-6. **Ctrl+S** se save karo
-
----
-
-Aapka folder ab aisa dikhna chahiye:
-```
-📁 node_modules
-📄 Dockerfile        ← NAYA
-📄 server.js
-📄 package.json
-📄 package-lock.json
