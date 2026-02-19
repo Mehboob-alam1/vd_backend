@@ -23,19 +23,28 @@ app.post('/api/fetch-video', async (req, res) => {
 
   console.log('🔥 Fetching:', url);
 
-  // Platform detect karo
   const isInstagram = url.includes('instagram.com');
   const isFacebook = url.includes('facebook.com') || url.includes('fb.com') || url.includes('fb.watch');
 
   try {
-    // Instagram aur Facebook ke liye special flags
     let command;
 
-    if (isInstagram || isFacebook) {
+    if (isInstagram) {
       command = `yt-dlp --dump-json --no-warnings \
         --no-check-certificates \
-        --add-header "User-Agent:Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" \
+        --add-header "User-Agent:Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1" \
+        --add-header "Accept:text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8" \
         --add-header "Accept-Language:en-US,en;q=0.9" \
+        --add-header "Accept-Encoding:gzip, deflate, br" \
+        --add-header "Referer:https://www.instagram.com/" \
+        "${url}"`;
+    } else if (isFacebook) {
+      command = `yt-dlp --dump-json --no-warnings \
+        --no-check-certificates \
+        --add-header "User-Agent:Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1" \
+        --add-header "Accept:text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8" \
+        --add-header "Accept-Language:en-US,en;q=0.9" \
+        --add-header "Referer:https://www.facebook.com/" \
         "${url}"`;
     } else {
       command = `yt-dlp --dump-json --no-warnings "${url}"`;
@@ -58,11 +67,9 @@ app.post('/api/fetch-video', async (req, res) => {
         const allQualities = [];
         const seenHeights = new Set();
 
-        // Best combined formats (video+audio)
         const combinedFormats = videoInfo.formats.filter(f =>
           f.vcodec !== 'none' && f.acodec !== 'none' && f.ext === 'mp4' && f.height
         );
-
         combinedFormats.sort((a, b) => (b.height || 0) - (a.height || 0));
 
         for (const fmt of combinedFormats) {
@@ -76,7 +83,6 @@ app.post('/api/fetch-video', async (req, res) => {
           }
         }
 
-        // Agar combined nahi mila to video-only formats
         if (allQualities.length === 0) {
           const videoOnlyFormats = videoInfo.formats
             .filter(f => f.vcodec !== 'none' && f.ext === 'mp4' && f.height)
@@ -94,9 +100,7 @@ app.post('/api/fetch-video', async (req, res) => {
           }
         }
 
-        // Koi bhi format nahi mila
         if (allQualities.length === 0) {
-          // Last resort: koi bhi video format
           const anyFormat = videoInfo.formats
             .filter(f => f.vcodec !== 'none' && f.url)
             .sort((a, b) => (b.height || 0) - (a.height || 0));
@@ -133,9 +137,15 @@ app.post('/api/fetch-video', async (req, res) => {
     }
 
     if (mediaItems.length === 0) {
-      return res.status(500).json({
-        status: 'error',
-        error: 'No videos found. Video may be private or login required.'
+      // Instagram/Facebook ke liye isPrivate false rakho — error dikhao
+      return res.status(200).json({
+        status: 'success',
+        data: {
+          items: [],
+          count: 0,
+          isPrivate: false,
+          errorMsg: 'Video fetch nahi ho saka. Login required ho sakta hai.'
+        }
       });
     }
 
@@ -150,21 +160,6 @@ app.post('/api/fetch-video', async (req, res) => {
 
   } catch (error) {
     console.error('🔴 Error:', error.message);
-
-    // Private content check
-    if (error.message.includes('login') ||
-        error.message.includes('private') ||
-        error.message.includes('authentication')) {
-      return res.status(200).json({
-        status: 'success',
-        data: {
-          items: [],
-          count: 0,
-          isPrivate: true
-        }
-      });
-    }
-
     res.status(500).json({
       status: 'error',
       error: error.message
