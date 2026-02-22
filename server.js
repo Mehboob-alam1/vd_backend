@@ -52,29 +52,28 @@ app.post('/api/fetch-video', async (req, res) => {
     } else if (isTiktok) {
       command = `yt-dlp --dump-json --no-warnings \
         --no-check-certificates \
-        --extractor-args "tiktok:api_hostname=api16-normal-c-useast1a.tiktokv.com;app_version=26.1.3;app_name=trill" \
+        --force-ipv4 \
         --add-header "User-Agent:Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1" \
         --add-header "Referer:https://www.tiktok.com/" \
+        --add-header "Cookie:tt_webid_v2=0" \
         "${url}"`;
 
-    } else if (isYoutube) {
+} else if (isYoutube) {
       const isPlaylist = url.includes('playlist') || url.includes('list=');
       if (isPlaylist) {
         command = `yt-dlp --dump-json --no-warnings \
           --no-check-certificates \
           --yes-playlist \
-          --flat-playlist \
-          --extractor-args "youtube:player_client=android,web" \
+          --extractor-args "youtube:player_client=android" \
           --add-header "User-Agent:com.google.android.youtube/17.36.4 (Linux; U; Android 12; GB) gzip" \
           "${url}"`;
       } else {
         command = `yt-dlp --dump-json --no-warnings \
           --no-check-certificates \
-          --extractor-args "youtube:player_client=android,web" \
+          --extractor-args "youtube:player_client=android" \
           --add-header "User-Agent:com.google.android.youtube/17.36.4 (Linux; U; Android 12; GB) gzip" \
           "${url}"`;
       }
-
     } else {
       command = `yt-dlp --dump-json --no-warnings "${url}"`;
     }
