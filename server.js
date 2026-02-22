@@ -37,29 +37,30 @@ app.post('/api/fetch-video', async (req, res) => {
         --add-header "User-Agent:Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1" \
         --add-header "Accept:text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8" \
         --add-header "Accept-Language:en-US,en;q=0.9" \
-        --add-header "Accept-Encoding:gzip, deflate, br" \
         --add-header "Referer:https://www.instagram.com/" \
         "${url}"`;
 
     } else if (isFacebook) {
       command = `yt-dlp --dump-json --no-warnings \
         --no-check-certificates \
-        --cookies-from-browser chrome \
-        --add-header "User-Agent:Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1" \
+        --add-header "User-Agent:Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36" \
+        --add-header "Accept:text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8" \
+        --add-header "Accept-Language:en-US,en;q=0.5" \
         --add-header "Referer:https://www.facebook.com/" \
         "${url}"`;
 
     } else if (isTiktok) {
-      // TikTok: sirf combined formats (video+audio) lo, qs=14 exclude karo
       command = `yt-dlp --dump-json --no-warnings \
+        --no-check-certificates \
         --add-header "User-Agent:Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1" \
-        --format "bv*[ext=mp4]+ba/b[ext=mp4]/b" \
+        --add-header "Referer:https://www.tiktok.com/" \
         "${url}"`;
 
     } else if (isYoutube) {
       command = `yt-dlp --dump-json --no-warnings \
-        --add-header "User-Agent:Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36" \
-        --extractor-args "youtube:player_client=web,mweb" \
+        --no-check-certificates \
+        --extractor-args "youtube:player_client=android,web" \
+        --add-header "User-Agent:com.google.android.youtube/17.36.4 (Linux; U; Android 12; GB) gzip" \
         "${url}"`;
 
     } else {
@@ -83,7 +84,6 @@ app.post('/api/fetch-video', async (req, res) => {
         const allQualities = [];
         const seenHeights = new Set();
 
-        // TikTok ke liye: qs=14 wale formats exclude karo (video-only streams)
         let combinedFormats;
         if (isTiktok) {
           combinedFormats = videoInfo.formats.filter(f =>
