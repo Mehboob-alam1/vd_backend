@@ -11,4 +11,4 @@ COPY package*.json ./
 RUN npm install
 COPY . .
 EXPOSE 3000
-CMD ["node", "server.js"]
+CMD ["sh", "-c", "pip3 install -U yt-dlp --break-system-packages && node server.js"]
