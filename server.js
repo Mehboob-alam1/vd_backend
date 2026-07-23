@@ -333,10 +333,13 @@ function pickFormats(videoInfo, isTiktok) {
   const seenHeights = new Set();
   const formats = Array.isArray(videoInfo.formats) ? videoInfo.formats : [];
 
+  const isImageUrl = (u) => /\.(jpg|jpeg|png|webp|gif|bmp)(\?|$)/i.test(String(u || ''));
+
   // Prefer progressive mp4 with audio+video (best for mobile apps)
   let combinedFormats = formats.filter(
     (f) =>
       f.url &&
+      !isImageUrl(f.url) &&
       f.vcodec !== 'none' &&
       f.acodec !== 'none' &&
       f.protocol !== 'mhtml' &&
@@ -347,6 +350,7 @@ function pickFormats(videoInfo, isTiktok) {
     combinedFormats = formats.filter(
       (f) =>
         f.url &&
+        !isImageUrl(f.url) &&
         f.vcodec !== 'none' &&
         f.acodec !== 'none' &&
         !String(f.protocol || '').includes('m3u8') &&
@@ -356,7 +360,9 @@ function pickFormats(videoInfo, isTiktok) {
 
   // Fall back to any video URL including HLS (better than nothing)
   if (combinedFormats.length === 0) {
-    combinedFormats = formats.filter((f) => f.url && f.vcodec !== 'none');
+    combinedFormats = formats.filter(
+      (f) => f.url && !isImageUrl(f.url) && f.vcodec && f.vcodec !== 'none'
+    );
   }
 
   if (isTiktok) {
@@ -378,7 +384,7 @@ function pickFormats(videoInfo, isTiktok) {
     if (allQualities.length >= 8) break;
   }
 
-  if (allQualities.length === 0 && videoInfo.url) {
+  if (allQualities.length === 0 && videoInfo.url && !isImageUrl(videoInfo.url)) {
     allQualities.push({
       quality: 'Auto',
       video_url: videoInfo.url,
@@ -387,6 +393,42 @@ function pickFormats(videoInfo, isTiktok) {
   }
 
   return allQualities;
+}
+
+function refererForMediaUrl(mediaUrl) {
+  try {
+    const host = new URL(mediaUrl).hostname.toLowerCase();
+    if (host.includes('tiktok') || host.includes('musical.ly') || host.includes('byteoversea')) {
+      return 'https://www.tiktok.com/';
+    }
+    if (host.includes('instagram') || host.includes('cdninstagram') || host.includes('fbcdn')) {
+      // Instagram often serves via fbcdn
+      if (host.includes('instagram') || host.includes('cdninstagram')) {
+        return 'https://www.instagram.com/';
+      }
+      return 'https://www.facebook.com/';
+    }
+    if (host.includes('facebook') || host.includes('fbcdn') || host.includes('fb.com')) {
+      return 'https://www.facebook.com/';
+    }
+    if (host.includes('youtube') || host.includes('googlevideo') || host.includes('ytimg')) {
+      return 'https://www.youtube.com/';
+    }
+  } catch {
+    // ignore
+  }
+  return 'https://www.google.com/';
+}
+
+function proxyHeadersFor(mediaUrl) {
+  return {
+    'User-Agent':
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+    Accept: '*/*',
+    'Accept-Language': 'en-US,en;q=0.9',
+    Referer: refererForMediaUrl(mediaUrl),
+    Origin: refererForMediaUrl(mediaUrl).replace(/\/$/, ''),
+  };
 }
 
 function friendlyError(raw, platform = {}) {
@@ -424,10 +466,91 @@ app.get('/', (req, res) => {
     message: 'Video Downloader API is running',
     cookies: hasCookies(),
     proxy: Boolean(PROXY_URL),
+    endpoints: ['GET /', 'POST /api/fetch-video', 'GET /api/proxy-download?url='],
     tip: hasCookies()
       ? undefined
       : 'Set Railway variable COOKIES_CONTENT with Netscape cookies.txt export to unlock Facebook/Instagram/YouTube/TikTok.',
   });
+});
+
+/**
+ * Streams a CDN media URL through this server so the mobile app can download
+ * when direct CDN TLS/hotlink checks fail.
+ */
+app.get('/api/proxy-download', async (req, res) => {
+  const targetUrl = String(req.query.url || '').trim();
+  if (!targetUrl) {
+    return res.status(400).json({ status: 'error', error: 'url query param is required' });
+  }
+
+  let parsed;
+  try {
+    parsed = new URL(targetUrl);
+  } catch {
+    return res.status(400).json({ status: 'error', error: 'Invalid url' });
+  }
+
+  if (!['http:', 'https:'].includes(parsed.protocol)) {
+    return res.status(400).json({ status: 'error', error: 'Only http/https URLs allowed' });
+  }
+
+  console.log('📥 proxy-download:', targetUrl.slice(0, 180));
+
+  try {
+    const upstream = await fetch(targetUrl, {
+      method: 'GET',
+      redirect: 'follow',
+      headers: {
+        ...proxyHeadersFor(targetUrl),
+        ...(req.headers.range ? { Range: req.headers.range } : {}),
+      },
+    });
+
+    if (!upstream.ok && upstream.status !== 206) {
+      const errText = await upstream.text().catch(() => '');
+      console.error('📥 upstream failed', upstream.status, errText.slice(0, 200));
+      return res.status(upstream.status).json({
+        status: 'error',
+        error: `Upstream returned ${upstream.status}`,
+      });
+    }
+
+    const contentType = upstream.headers.get('content-type') || 'application/octet-stream';
+    const contentLength = upstream.headers.get('content-length');
+    const contentRange = upstream.headers.get('content-range');
+    const acceptRanges = upstream.headers.get('accept-ranges');
+
+    res.status(upstream.status);
+    res.setHeader('Content-Type', contentType);
+    res.setHeader('Content-Disposition', 'attachment; filename="video.mp4"');
+    res.setHeader('Cache-Control', 'no-store');
+    if (contentLength) res.setHeader('Content-Length', contentLength);
+    if (contentRange) res.setHeader('Content-Range', contentRange);
+    if (acceptRanges) res.setHeader('Accept-Ranges', acceptRanges);
+    res.setHeader('Access-Control-Allow-Origin', '*');
+
+    if (!upstream.body) {
+      const buf = Buffer.from(await upstream.arrayBuffer());
+      return res.end(buf);
+    }
+
+    const { Readable } = require('stream');
+    const nodeStream = Readable.fromWeb(upstream.body);
+    nodeStream.on('error', (err) => {
+      console.error('📥 stream error:', err.message);
+      if (!res.headersSent) {
+        res.status(502).json({ status: 'error', error: 'Stream failed' });
+      } else {
+        res.destroy(err);
+      }
+    });
+    nodeStream.pipe(res);
+  } catch (err) {
+    console.error('📥 proxy error:', err.message);
+    if (!res.headersSent) {
+      return res.status(502).json({ status: 'error', error: err.message });
+    }
+  }
 });
 
 app.post('/api/fetch-video', async (req, res) => {
