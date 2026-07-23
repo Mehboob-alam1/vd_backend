@@ -7,16 +7,25 @@ const path = require('path');
 const app = express();
 const PORT = process.env.PORT || 3000;
 const COOKIES_FILE = process.env.COOKIES_FILE || path.join(__dirname, 'cookies.txt');
-const REQUEST_TIMEOUT_MS = Number(process.env.YTDLP_TIMEOUT_MS || 90000);
+const REQUEST_TIMEOUT_MS = Number(process.env.YTDLP_TIMEOUT_MS || 120000);
+const PROXY_URL = process.env.PROXY_URL || process.env.HTTPS_PROXY || '';
 
 app.use(cors());
 app.use(express.json({ limit: '1mb' }));
 
 function cleanUrl(rawUrl) {
   try {
-    const u = new URL(String(rawUrl).trim());
-    // Strip tracking params that sometimes break extractors
-    ['igsh', 'igshid', 'utm_source', 'utm_medium', 'utm_campaign', 'fbclid'].forEach((p) => {
+    let input = String(rawUrl).trim();
+
+    // Normalize common short / share hosts
+    input = input
+      .replace('://m.facebook.com/', '://www.facebook.com/')
+      .replace('://m.youtube.com/', '://www.youtube.com/')
+      .replace('://www.youtu.be/', '://youtu.be/')
+      .replace('://vm.tiktok.com/', '://www.tiktok.com/');
+
+    const u = new URL(input);
+    ['igsh', 'igshid', 'utm_source', 'utm_medium', 'utm_campaign', 'fbclid', 'si', 'feature'].forEach((p) => {
       u.searchParams.delete(p);
     });
     return u.toString();
@@ -29,9 +38,13 @@ function detectPlatform(url) {
   const u = url.toLowerCase();
   return {
     isInstagram: u.includes('instagram.com') || u.includes('instagr.am'),
-    isFacebook: u.includes('facebook.com') || u.includes('fb.com') || u.includes('fb.watch'),
+    isFacebook:
+      u.includes('facebook.com') ||
+      u.includes('fb.com') ||
+      u.includes('fb.watch') ||
+      u.includes('fb.gg'),
     isTiktok: u.includes('tiktok.com') || u.includes('vt.tiktok.com'),
-    isYoutube: u.includes('youtube.com') || u.includes('youtu.be') || u.includes('youtube.com/shorts'),
+    isYoutube: u.includes('youtube.com') || u.includes('youtu.be'),
   };
 }
 
@@ -43,70 +56,185 @@ function hasCookies() {
   }
 }
 
-function buildYtDlpArgs(url) {
-  const { isInstagram, isFacebook, isTiktok, isYoutube } = detectPlatform(url);
-  const isPlaylist = isYoutube && (url.includes('playlist') || url.includes('list='));
-
+function baseArgs() {
   const args = [
     '--dump-json',
     '--no-warnings',
     '--no-check-certificates',
     '--no-playlist',
     '--socket-timeout', '30',
-    '--retries', '3',
-    '--fragment-retries', '3',
+    '--retries', '5',
+    '--fragment-retries', '5',
+    '--geo-bypass',
   ];
 
-  if (isPlaylist) {
-    // replace --no-playlist
-    const idx = args.indexOf('--no-playlist');
-    if (idx !== -1) args.splice(idx, 1);
-    args.push('--yes-playlist');
-  }
-
-  // Browser TLS fingerprint — required for Instagram (and helps TikTok/FB)
-  if (isInstagram || isTiktok || isFacebook) {
-    args.push('--impersonate', 'chrome');
+  if (PROXY_URL) {
+    args.push('--proxy', PROXY_URL);
   }
 
   if (hasCookies()) {
     args.push('--cookies', COOKIES_FILE);
   }
 
-  if (isInstagram) {
-    args.push(
-      '--add-header',
-      'User-Agent:Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-      '--add-header',
-      'Accept-Language:en-US,en;q=0.9',
-      '--add-header',
-      'Referer:https://www.instagram.com/'
-    );
-  } else if (isFacebook) {
-    args.push(
-      '--add-header',
-      'User-Agent:Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-      '--add-header',
-      'Referer:https://www.facebook.com/'
-    );
+  return args;
+}
+
+/**
+ * Build ordered strategies. First success wins.
+ * YouTube: prefer clients that don't need PO tokens on datacenter IPs.
+ */
+function buildStrategies(url) {
+  const { isInstagram, isFacebook, isTiktok, isYoutube } = detectPlatform(url);
+  const isPlaylist = isYoutube && (url.includes('playlist') || /[?&]list=/.test(url)) && !url.includes('watch?v=');
+  const strategies = [];
+
+  const withPlaylist = (args) => {
+    if (!isPlaylist) return args;
+    const out = args.filter((a) => a !== '--no-playlist');
+    out.push('--yes-playlist');
+    return out;
+  };
+
+  if (isYoutube) {
+    // android_vr: no PO token required, progressive formats
+    strategies.push({
+      name: 'youtube-android_vr',
+      args: withPlaylist([
+        ...baseArgs(),
+        '--js-runtimes', 'node',
+        '--remote-components', 'ejs:github',
+        '--extractor-args', 'youtube:player_client=android_vr',
+        url,
+      ]),
+    });
+
+    // web_safari: HLS formats, often works without PO for metadata/urls
+    strategies.push({
+      name: 'youtube-web_safari',
+      args: withPlaylist([
+        ...baseArgs(),
+        '--js-runtimes', 'node',
+        '--remote-components', 'ejs:github',
+        '--extractor-args', 'youtube:player_client=web_safari',
+        url,
+      ]),
+    });
+
+    // web_embedded: embeddable videos, no PO
+    strategies.push({
+      name: 'youtube-web_embedded',
+      args: withPlaylist([
+        ...baseArgs(),
+        '--js-runtimes', 'node',
+        '--remote-components', 'ejs:github',
+        '--extractor-args', 'youtube:player_client=web_embedded',
+        url,
+      ]),
+    });
+
+    // tv + mweb fallback
+    strategies.push({
+      name: 'youtube-tv-mweb',
+      args: withPlaylist([
+        ...baseArgs(),
+        '--js-runtimes', 'node',
+        '--remote-components', 'ejs:github',
+        '--extractor-args', 'youtube:player_client=tv,mweb,android_vr',
+        url,
+      ]),
+    });
   } else if (isTiktok) {
-    args.push(
-      '--force-ipv4',
-      '--add-header',
-      'User-Agent:Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-      '--add-header',
-      'Referer:https://www.tiktok.com/'
-    );
-  } else if (isYoutube) {
-    // Multiple clients improve success on cloud IPs
-    args.push(
-      '--extractor-args',
-      'youtube:player_client=android,ios,web'
-    );
+    strategies.push({
+      name: 'tiktok-impersonate',
+      args: [
+        ...baseArgs(),
+        '--impersonate', 'chrome',
+        '--force-ipv4',
+        '--add-header', 'Referer:https://www.tiktok.com/',
+        url,
+      ],
+    });
+
+    strategies.push({
+      name: 'tiktok-mobile-api',
+      args: [
+        ...baseArgs(),
+        '--impersonate', 'chrome://110',
+        '--force-ipv4',
+        '--extractor-args', 'tiktok:api_hostname=api16-normal-c-useast1a.tiktokv.com;app_info=7354952906226026501',
+        '--add-header',
+        'User-Agent:Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1',
+        '--add-header', 'Referer:https://www.tiktok.com/',
+        url,
+      ],
+    });
+
+    strategies.push({
+      name: 'tiktok-basic',
+      args: [
+        ...baseArgs(),
+        '--force-ipv4',
+        url,
+      ],
+    });
+  } else if (isFacebook) {
+    strategies.push({
+      name: 'facebook-impersonate',
+      args: [
+        ...baseArgs(),
+        '--impersonate', 'chrome',
+        '--add-header', 'Referer:https://www.facebook.com/',
+        url,
+      ],
+    });
+
+    strategies.push({
+      name: 'facebook-mobile',
+      args: [
+        ...baseArgs(),
+        '--impersonate', 'chrome://110',
+        '--add-header',
+        'User-Agent:Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1',
+        '--add-header', 'Referer:https://m.facebook.com/',
+        url,
+      ],
+    });
+
+    strategies.push({
+      name: 'facebook-basic',
+      args: [
+        ...baseArgs(),
+        url,
+      ],
+    });
+  } else if (isInstagram) {
+    strategies.push({
+      name: 'instagram-impersonate',
+      args: [
+        ...baseArgs(),
+        '--impersonate', 'chrome',
+        '--add-header', 'Referer:https://www.instagram.com/',
+        url,
+      ],
+    });
+
+    strategies.push({
+      name: 'instagram-chrome110',
+      args: [
+        ...baseArgs(),
+        '--impersonate', 'chrome://110',
+        '--add-header', 'Referer:https://www.instagram.com/',
+        url,
+      ],
+    });
+  } else {
+    strategies.push({
+      name: 'generic',
+      args: [...baseArgs(), '--impersonate', 'chrome', url],
+    });
   }
 
-  args.push(url);
-  return args;
+  return strategies;
 }
 
 function runYtDlp(args) {
@@ -155,52 +283,73 @@ function runYtDlp(args) {
   });
 }
 
+async function fetchWithFallbacks(url) {
+  const strategies = buildStrategies(url);
+  const errors = [];
+
+  for (const strategy of strategies) {
+    try {
+      console.log(`▶️ try: ${strategy.name}`);
+      const result = await runYtDlp(strategy.args);
+      console.log(`✅ ok: ${strategy.name}`);
+      return result;
+    } catch (err) {
+      console.error(`❌ fail: ${strategy.name}:`, String(err.message).slice(0, 300));
+      errors.push(`${strategy.name}: ${String(err.message).slice(0, 200)}`);
+    }
+  }
+
+  throw new Error(errors.join(' | ') || 'All strategies failed');
+}
+
 function pickFormats(videoInfo, isTiktok) {
   const allQualities = [];
   const seenHeights = new Set();
   const formats = Array.isArray(videoInfo.formats) ? videoInfo.formats : [];
 
-  let combinedFormats = formats.filter((f) =>
-    f.vcodec !== 'none' &&
-    f.acodec !== 'none' &&
-    (f.ext === 'mp4' || f.ext === 'webm' || !f.ext) &&
-    f.url &&
-    f.height
+  // Prefer progressive mp4 with audio+video (best for mobile apps)
+  let combinedFormats = formats.filter(
+    (f) =>
+      f.url &&
+      f.vcodec !== 'none' &&
+      f.acodec !== 'none' &&
+      f.protocol !== 'mhtml' &&
+      (f.ext === 'mp4' || f.container === 'mp4' || f.format_id === '18' || f.format_id === '22')
   );
+
+  if (combinedFormats.length === 0) {
+    combinedFormats = formats.filter(
+      (f) =>
+        f.url &&
+        f.vcodec !== 'none' &&
+        f.acodec !== 'none' &&
+        !String(f.protocol || '').includes('m3u8') &&
+        !String(f.protocol || '').includes('dash')
+    );
+  }
+
+  // Fall back to any video URL including HLS (better than nothing)
+  if (combinedFormats.length === 0) {
+    combinedFormats = formats.filter((f) => f.url && f.vcodec !== 'none');
+  }
 
   if (isTiktok) {
     combinedFormats = combinedFormats.filter((f) => !(f.url && f.url.includes('qs=14')));
   }
 
-  combinedFormats.sort((a, b) => (b.height || 0) - (a.height || 0));
+  combinedFormats.sort((a, b) => (b.height || b.tbr || 0) - (a.height || a.tbr || 0));
 
   for (const fmt of combinedFormats) {
-    if (!seenHeights.has(fmt.height)) {
-      seenHeights.add(fmt.height);
-      allQualities.push({
-        quality: `${fmt.height}p`,
-        video_url: fmt.url,
-        height: fmt.height,
-      });
-    }
-  }
-
-  if (allQualities.length === 0) {
-    const videoOnly = formats
-      .filter((f) => f.vcodec !== 'none' && f.url && (f.ext === 'mp4' || f.height))
-      .sort((a, b) => (b.height || 0) - (a.height || 0));
-
-    for (const fmt of videoOnly) {
-      const h = fmt.height || 0;
-      if (h && seenHeights.has(h)) continue;
-      if (h) seenHeights.add(h);
-      allQualities.push({
-        quality: h ? `${h}p` : 'Auto',
-        video_url: fmt.url,
-        height: h,
-      });
-      if (allQualities.length >= 5) break;
-    }
+    const h = fmt.height || 0;
+    const key = h || fmt.format_id || fmt.url;
+    if (seenHeights.has(key)) continue;
+    seenHeights.add(key);
+    allQualities.push({
+      quality: h ? `${h}p` : fmt.format_note || fmt.format_id || 'Auto',
+      video_url: fmt.url,
+      height: h,
+    });
+    if (allQualities.length >= 8) break;
   }
 
   if (allQualities.length === 0 && videoInfo.url) {
@@ -216,20 +365,19 @@ function pickFormats(videoInfo, isTiktok) {
 
 function friendlyError(raw) {
   const msg = String(raw || '');
-  if (/empty media response|login required|cookies/i.test(msg)) {
-    return 'Instagram blocked the request. Public reels sometimes need cookies on cloud servers. Try another link, or add cookies.txt on the server.';
+  if (/login required|cookies|empty media response/i.test(msg)) {
+    return 'This video needs login/cookies on cloud servers. Use a public link or add cookies.txt.';
   }
-  if (/Sign in to confirm|bot|confirm you.?re not a bot|HTTP Error 403/i.test(msg)) {
-    return 'YouTube blocked this cloud IP. Try again later or add cookies.txt.';
+  if (/Sign in to confirm|not a bot|HTTP Error 403|Requested format is not available/i.test(msg)) {
+    return 'Platform blocked this cloud IP. Try again later, or set PROXY_URL / cookies.txt in Railway.';
   }
-  if (/Unable to extract|Unsupported URL|No video/i.test(msg)) {
-    return 'Could not extract video from this URL. Make sure the link is public.';
+  if (/Unable to extract|Unsupported URL|No video formats/i.test(msg)) {
+    return 'Could not extract video. Make sure the link is public and not region-locked.';
   }
   if (/timed out/i.test(msg)) {
     return 'Video fetch timed out. Please try again.';
   }
-  // Keep response readable for the app
-  return msg.split('\n').filter(Boolean).slice(-3).join(' ').slice(0, 500);
+  return msg.split('\n').filter(Boolean).slice(-2).join(' ').slice(0, 500);
 }
 
 app.get('/', (req, res) => {
@@ -237,6 +385,7 @@ app.get('/', (req, res) => {
     status: 'ok',
     message: 'Video Downloader API is running',
     cookies: hasCookies(),
+    proxy: Boolean(PROXY_URL),
   });
 });
 
@@ -251,13 +400,10 @@ app.post('/api/fetch-video', async (req, res) => {
   const { isTiktok } = detectPlatform(url);
 
   console.log('🔥 Fetching:', url);
-  console.log('🍪 Cookies:', hasCookies() ? `yes (${COOKIES_FILE})` : 'no');
+  console.log('🍪 Cookies:', hasCookies() ? 'yes' : 'no', '| proxy:', PROXY_URL ? 'yes' : 'no');
 
   try {
-    const args = buildYtDlpArgs(url);
-    console.log('▶️ yt-dlp', args.join(' '));
-
-    const { stdout } = await runYtDlp(args);
+    const { stdout } = await fetchWithFallbacks(url);
     const lines = stdout.trim().split('\n').filter((line) => line.trim());
     const mediaItems = [];
 
@@ -270,6 +416,7 @@ app.post('/api/fetch-video', async (req, res) => {
         const defaultQuality =
           allQualities.find((q) => q.height === 1080) ||
           allQualities.find((q) => q.height === 720) ||
+          allQualities.find((q) => q.height === 360) ||
           allQualities[0];
 
         mediaItems.push({
@@ -317,5 +464,5 @@ app.post('/api/fetch-video', async (req, res) => {
 
 app.listen(PORT, () => {
   console.log(`🚀 Server running on http://localhost:${PORT}`);
-  console.log(`🍪 Cookies file: ${COOKIES_FILE} (${hasCookies() ? 'found' : 'missing'})`);
+  console.log(`🍪 Cookies: ${hasCookies() ? 'found' : 'missing'} | proxy: ${PROXY_URL ? 'set' : 'none'}`);
 });

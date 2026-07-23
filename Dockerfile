@@ -17,5 +17,8 @@ COPY package*.json ./
 RUN npm install --omit=dev
 COPY . .
 
+ENV NODE_PATH=/usr/local/bin/node
 EXPOSE 3000
+
+# Keep yt-dlp fresh on every boot (extractors change often)
 CMD ["sh", "-c", "pip3 install -U --break-system-packages 'yt-dlp[default,curl-cffi]' && node server.js"]
