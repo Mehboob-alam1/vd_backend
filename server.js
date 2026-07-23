@@ -13,6 +13,32 @@ const PROXY_URL = process.env.PROXY_URL || process.env.HTTPS_PROXY || '';
 app.use(cors());
 app.use(express.json({ limit: '1mb' }));
 
+/** Load cookies from Railway env vars into cookies.txt (Netscape format). */
+function bootstrapCookiesFromEnv() {
+  try {
+    let content = process.env.COOKIES_CONTENT || '';
+    if (!content && process.env.COOKIES_BASE64) {
+      content = Buffer.from(process.env.COOKIES_BASE64, 'base64').toString('utf8');
+    }
+    content = String(content || '').trim();
+    if (!content) return false;
+
+    // Accept pasted cookie exports that forgot the header
+    if (!content.includes('# Netscape') && !content.includes('# HTTP Cookie File')) {
+      content = `# Netscape HTTP Cookie File\n${content}`;
+    }
+
+    fs.writeFileSync(COOKIES_FILE, content, 'utf8');
+    console.log(`🍪 Wrote cookies file (${content.length} chars) → ${COOKIES_FILE}`);
+    return true;
+  } catch (err) {
+    console.error('🍪 Failed to write cookies from env:', err.message);
+    return false;
+  }
+}
+
+bootstrapCookiesFromEnv();
+
 function cleanUrl(rawUrl) {
   try {
     let input = String(rawUrl).trim();
@@ -363,13 +389,25 @@ function pickFormats(videoInfo, isTiktok) {
   return allQualities;
 }
 
-function friendlyError(raw) {
+function friendlyError(raw, platform = {}) {
   const msg = String(raw || '');
-  if (/login required|cookies|empty media response/i.test(msg)) {
-    return 'This video needs login/cookies on cloud servers. Use a public link or add cookies.txt.';
-  }
-  if (/Sign in to confirm|not a bot|HTTP Error 403|Requested format is not available/i.test(msg)) {
-    return 'Platform blocked this cloud IP. Try again later, or set PROXY_URL / cookies.txt in Railway.';
+  const needsAuth = /login required|cookies|empty media response|rate-limit reached/i.test(msg);
+  const blocked = /Sign in to confirm|not a bot|HTTP Error 403|Requested format is not available|blocked/i.test(msg);
+
+  if (needsAuth || blocked) {
+    if (platform.isFacebook) {
+      return 'Facebook blocked the cloud server. Add COOKIES_CONTENT in Railway (export facebook.com cookies while logged in).';
+    }
+    if (platform.isYoutube) {
+      return 'YouTube blocked the cloud server. Add COOKIES_CONTENT in Railway (export youtube.com cookies) or set PROXY_URL.';
+    }
+    if (platform.isTiktok) {
+      return 'TikTok blocked the cloud server. Add COOKIES_CONTENT in Railway (export tiktok.com cookies) or set PROXY_URL.';
+    }
+    if (platform.isInstagram) {
+      return 'Instagram blocked the cloud server. Add COOKIES_CONTENT in Railway (export instagram.com cookies while logged in).';
+    }
+    return 'Platform blocked this cloud IP. Add COOKIES_CONTENT or PROXY_URL in Railway Variables.';
   }
   if (/Unable to extract|Unsupported URL|No video formats/i.test(msg)) {
     return 'Could not extract video. Make sure the link is public and not region-locked.';
@@ -386,6 +424,9 @@ app.get('/', (req, res) => {
     message: 'Video Downloader API is running',
     cookies: hasCookies(),
     proxy: Boolean(PROXY_URL),
+    tip: hasCookies()
+      ? undefined
+      : 'Set Railway variable COOKIES_CONTENT with Netscape cookies.txt export to unlock Facebook/Instagram/YouTube/TikTok.',
   });
 });
 
@@ -397,7 +438,8 @@ app.post('/api/fetch-video', async (req, res) => {
   }
 
   const url = cleanUrl(rawUrl);
-  const { isTiktok } = detectPlatform(url);
+  const platform = detectPlatform(url);
+  const { isTiktok } = platform;
 
   console.log('🔥 Fetching:', url);
   console.log('🍪 Cookies:', hasCookies() ? 'yes' : 'no', '| proxy:', PROXY_URL ? 'yes' : 'no');
@@ -457,7 +499,9 @@ app.post('/api/fetch-video', async (req, res) => {
     console.error('🔴 Error:', error.message);
     return res.status(500).json({
       status: 'error',
-      error: friendlyError(error.message),
+      error: friendlyError(error.message, platform),
+      needsCookies: !hasCookies(),
+      cookiesLoaded: hasCookies(),
     });
   }
 });
